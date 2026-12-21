@@ -1,0 +1,296 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/app/menu/vpn
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VpnMenu"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'app.menu.vpn'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'app.menu.vpn'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+              implementation 'com.wireguard.android:tunnel:1.0.20230706'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="منوی VPN"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/app/menu/vpn/MainActivity.kt <<'EOF'
+          package app.menu.vpn
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.EditText
+          import android.widget.GridLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.wireguard.android.backend.GoBackend
+          import com.wireguard.android.backend.Tunnel
+          import com.wireguard.config.Config
+          import java.io.BufferedReader
+          import java.io.StringReader
+
+          class Item(val name: String, val emoji: String, val color: String, val kind: String, val hint: String = "")
+
+          class MainActivity : Activity() {
+
+              private val items = listOf(
+                  Item("وارپ", "☁️", "#F6821F", "wg", "کانفیگ WireGuard مربوط به WARP را اینجا بچسبانید (مثلاً با ابزار wgcf ساخته می‌شود)."),
+                  Item("وایرگارد", "🛡️", "#88171A", "wg", "متن کامل کانفیگ WireGuard را اینجا بچسبانید."),
+                  Item("ماسک", "🎭", "#7C4DFF", "soon"),
+                  Item("وارپ در وارپ", "🔁", "#E65100", "soon"),
+                  Item("سایفون", "🐚", "#1E88E5", "soon"),
+                  Item("تور", "🧅", "#7D4698", "soon"),
+                  Item("گف", "🧱", "#455A64", "soon"),
+                  Item("لنترن", "🏮", "#00A99D", "soon"),
+                  Item("Outline", "🔑", "#2D3B4E", "soon"),
+                  Item("پروکسی تلگرام", "✈️", "#229ED9", "soon"),
+                  Item("شبکه محلی", "📡", "#2E7D32", "soon"),
+                  Item("تست VPN", "🧪", "#C2185B", "soon")
+              )
+
+              private var backend: GoBackend? = null
+              private val tunnel = object : Tunnel {
+                  override fun getName() = "menu0"
+                  override fun onStateChange(newState: Tunnel.State) {}
+              }
+              private var pendingConfig: String? = null
+              private var statusView: TextView? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  backend = GoBackend(applicationContext)
+                  buildUi()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(40), dp(16), dp(24))
+                      setBackgroundColor(Color.parseColor("#F2F4F8"))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "منوی ابزارها"
+                      textSize = 22f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.parseColor("#14181F"))
+                      setPadding(dp(4), 0, 0, dp(20))
+                  })
+                  val grid = GridLayout(this).apply { columnCount = 3 }
+                  for (it in items) {
+                      val tile = TextView(this).apply {
+                          text = it.emoji + "\n" + it.name
+                          textSize = 13f
+                          gravity = Gravity.CENTER
+                          setTextColor(Color.WHITE)
+                          background = GradientDrawable().apply {
+                              cornerRadius = dp(18).toFloat()
+                              setColor(Color.parseColor(it.color))
+                          }
+                          setOnClickListener { _: View -> onTile(it) }
+                      }
+                      val lp = GridLayout.LayoutParams(
+                          GridLayout.spec(GridLayout.UNDEFINED, 1f),
+                          GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                      ).apply {
+                          width = 0
+                          height = dp(96)
+                          setMargins(dp(6), dp(6), dp(6), dp(6))
+                      }
+                      grid.addView(tile, lp)
+                  }
+                  root.addView(grid)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun onTile(item: Item) {
+                  if (item.kind == "wg") showWg(item)
+                  else Toast.makeText(this, item.name + ": در نسخه بعد اضافه می‌شود", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun showWg(item: Item) {
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  val key = "cfg_" + item.name
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(8), dp(20), 0)
+                  }
+                  box.addView(TextView(this).apply { text = item.hint; textSize = 13f })
+                  val input = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      minLines = 8
+                      gravity = Gravity.TOP or Gravity.START
+                      textSize = 12f
+                      typeface = Typeface.MONOSPACE
+                      setText(prefs.getString(key, ""))
+                  }
+                  box.addView(input)
+                  statusView = TextView(this).apply { text = "وضعیت: قطع"; setPadding(0, dp(8), 0, 0) }
+                  box.addView(statusView)
+
+                  val dialog = AlertDialog.Builder(this)
+                      .setTitle(item.emoji + " " + item.name)
+                      .setView(box)
+                      .setPositiveButton("اتصال", null)
+                      .setNegativeButton("قطع", null)
+                      .setNeutralButton("بستن", null)
+                      .create()
+                  dialog.show()
+                  dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                      val text = input.text.toString()
+                      prefs.edit().putString(key, text).apply()
+                      requestConnect(text)
+                  }
+                  dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { disconnect() }
+                  dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { dialog.dismiss() }
+              }
+
+              private fun requestConnect(cfg: String) {
+                  val intent = VpnService.prepare(this)
+                  if (intent != null) {
+                      pendingConfig = cfg
+                      @Suppress("DEPRECATION")
+                      startActivityForResult(intent, 1)
+                  } else {
+                      connect(cfg)
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  @Suppress("DEPRECATION")
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) {
+                      pendingConfig?.let { connect(it) }
+                  } else if (requestCode == 1) {
+                      toast("اجازه VPN داده نشد")
+                  }
+                  pendingConfig = null
+              }
+
+              private fun connect(cfg: String) {
+                  setStatus("در حال اتصال…")
+                  Thread {
+                      try {
+                          val config = Config.parse(BufferedReader(StringReader(cfg)))
+                          backend!!.setState(tunnel, Tunnel.State.UP, config)
+                          setStatus("وضعیت: متصل ✅")
+                      } catch (e: Exception) {
+                          setStatus("وضعیت: خطا")
+                          toast("خطا: " + (e.message ?: e.javaClass.simpleName))
+                      }
+                  }.start()
+              }
+
+              private fun disconnect() {
+                  Thread {
+                      try {
+                          backend!!.setState(tunnel, Tunnel.State.DOWN, null)
+                          setStatus("وضعیت: قطع")
+                      } catch (e: Exception) {
+                          toast("خطا: " + (e.message ?: e.javaClass.simpleName))
+                      }
+                  }.start()
+              }
+
+              private fun setStatus(s: String) = runOnUiThread { statusView?.text = s }
+              private fun toast(s: String) = runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VpnMenu-apk
+          path: app/build/outputs/apk/debug/*.apk
