@@ -1,0 +1,575 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/app/menu/vpn app/src/main/java/hev/htproxy app/src/main/jniLibs/arm64-v8a
+
+          meta() { curl -fsSL "https://repo1.maven.org/maven2/$1/maven-metadata.xml" | grep -oP '(?<=<release>)[^<]+'; }
+          TORV=$(meta info/guardianproject/tor-android)
+          JTORV=$(meta info/guardianproject/jtorctl)
+          echo "tor-android=$TORV jtorctl=$JTORV"
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VpnMenu"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle <<EOF
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'app.menu.vpn'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'app.menu.vpn'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 2
+                  versionName '2.0'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols.add('**/*.so')
+                  }
+              }
+          }
+          dependencies {
+              implementation 'com.wireguard.android:tunnel:1.0.20230706'
+              implementation 'info.guardianproject:tor-android:${TORV}'
+              implementation 'info.guardianproject:jtorctl:${JTORV}'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="منوی VPN"
+                  android:supportsRtl="true"
+                  android:extractNativeLibs="true"
+                  tools:replace="android:extractNativeLibs"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".TunService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          # Default JNI stub + bridge (rewritten by the tun2socks step if the class name differs)
+          cat > app/src/main/java/hev/htproxy/TProxyService.java <<'EOF'
+          package hev.htproxy;
+          public class TProxyService {
+              static { System.loadLibrary("hev-socks5-tunnel"); }
+              public static native void TProxyStartService(String configPath, int fd);
+              public static native void TProxyStopService();
+          }
+          EOF
+          cat > app/src/main/java/app/menu/vpn/Bridge.java <<'EOF'
+          package app.menu.vpn;
+          public class Bridge {
+              public static void start(String p, int fd) { hev.htproxy.TProxyService.TProxyStartService(p, fd); }
+              public static void stop() { hev.htproxy.TProxyService.TProxyStopService(); }
+          }
+          EOF
+
+          cat > app/src/main/java/app/menu/vpn/TunService.kt <<'EOF'
+          package app.menu.vpn
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import java.io.File
+
+          class TunService : VpnService() {
+              private var pfd: ParcelFileDescriptor? = null
+              private var running = false
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "stop") {
+                      stopTun(); stopSelf(); return START_NOT_STICKY
+                  }
+                  startTun(intent?.getIntExtra("port", 0) ?: 0, intent?.getBooleanExtra("udp", false) ?: false)
+                  return START_NOT_STICKY
+              }
+
+              override fun onRevoke() { stopTun(); Cores.proc?.destroy(); stopSelf() }
+              override fun onDestroy() { stopTun(); super.onDestroy() }
+
+              private fun startTun(port: Int, udp: Boolean) {
+                  stopTun()
+                  Cores.err = null
+                  val b = Builder().setSession("VpnMenu").setMtu(8500)
+                      .addAddress("198.18.0.1", 32).addAddress("fd00::1", 128)
+                      .addRoute("0.0.0.0", 0).addRoute("::", 0)
+                      .addDnsServer("198.18.0.2")
+                  try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                  val p = b.establish() ?: run { Cores.err = "VPN باز نشد"; return }
+                  pfd = p
+                  val cfg = File(filesDir, "hev.yml")
+                  cfg.writeText(
+                      "tunnel:\n  mtu: 8500\n" +
+                      "socks5:\n  port: $port\n  address: 127.0.0.1\n" + (if (udp) "  udp: 'udp'\n" else "") +
+                      "mapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 10000\n" +
+                      "misc:\n  log-level: warn\n"
+                  )
+                  running = true
+                  val fd = p.fd
+                  Thread {
+                      try { Bridge.start(cfg.absolutePath, fd) }
+                      catch (t: Throwable) { Cores.err = "tun2socks: " + t.toString() }
+                  }.start()
+              }
+
+              private fun stopTun() {
+                  if (running) { try { Bridge.stop() } catch (_: Throwable) {} ; running = false }
+                  try { pfd?.close() } catch (_: Exception) {}
+                  pfd = null
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/app/menu/vpn/MainActivity.kt <<'EOF'
+          package app.menu.vpn
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.ServiceConnection
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.os.IBinder
+          import android.text.InputType
+          import android.util.Base64
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.EditText
+          import android.widget.GridLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.wireguard.android.backend.GoBackend
+          import com.wireguard.android.backend.Tunnel
+          import com.wireguard.config.Config
+          import org.torproject.jni.TorService
+          import java.io.BufferedReader
+          import java.io.File
+          import java.io.StringReader
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+
+          class Item(val name: String, val emoji: String, val color: String, val kind: String, val hint: String = "")
+          class Ss(val host: String, val port: Int, val method: String, val pass: String)
+
+          object Cores {
+              @Volatile var proc: Process? = null
+              @Volatile var err: String? = null
+          }
+
+          class MainActivity : Activity() {
+
+              private val items = listOf(
+                  Item("وارپ", "☁️", "#F6821F", "wg", "کانفیگ WireGuard مربوط به WARP را اینجا بچسبانید (مثلاً با ابزار wgcf ساخته می‌شود)."),
+                  Item("وایرگارد", "🛡️", "#88171A", "wg", "متن کامل کانفیگ WireGuard را اینجا بچسبانید."),
+                  Item("ماسک", "🎭", "#7C4DFF", "soon"),
+                  Item("وارپ در وارپ", "🔁", "#E65100", "soon"),
+                  Item("سایفون", "🐚", "#1E88E5", "soon"),
+                  Item("تور", "🧅", "#7D4698", "tor", "اتصال به شبکه Tor. بار اول ممکن است ۱ تا ۲ دقیقه طول بکشد."),
+                  Item("گف", "🧱", "#455A64", "soon"),
+                  Item("لنترن", "🏮", "#00A99D", "soon"),
+                  Item("Outline", "🔑", "#2D3B4E", "ss", "کلید دسترسی Outline (شروع‌شونده با ss://) را بچسبانید."),
+                  Item("پروکسی تلگرام", "✈️", "#229ED9", "soon"),
+                  Item("شبکه محلی", "📡", "#2E7D32", "soon"),
+                  Item("تست VPN", "🧪", "#C2185B", "soon")
+              )
+
+              private var backend: GoBackend? = null
+              private val tunnel = object : Tunnel {
+                  override fun getName() = "menu0"
+                  override fun onStateChange(newState: Tunnel.State) {}
+              }
+              private var pendingAction: (() -> Unit)? = null
+              private var statusView: TextView? = null
+              private var torConn: ServiceConnection? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  backend = GoBackend(applicationContext)
+                  buildUi()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(40), dp(16), dp(24))
+                      setBackgroundColor(Color.parseColor("#F2F4F8"))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "منوی ابزارها"
+                      textSize = 22f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.parseColor("#14181F"))
+                      setPadding(dp(4), 0, 0, dp(20))
+                  })
+                  val grid = GridLayout(this).apply { columnCount = 3 }
+                  for (it in items) {
+                      val tile = TextView(this).apply {
+                          text = it.emoji + "\n" + it.name
+                          textSize = 13f
+                          gravity = Gravity.CENTER
+                          setTextColor(Color.WHITE)
+                          background = GradientDrawable().apply {
+                              cornerRadius = dp(18).toFloat()
+                              setColor(Color.parseColor(it.color))
+                          }
+                          setOnClickListener { _: View -> onTile(it) }
+                      }
+                      val lp = GridLayout.LayoutParams(
+                          GridLayout.spec(GridLayout.UNDEFINED, 1f),
+                          GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                      ).apply {
+                          width = 0
+                          height = dp(96)
+                          setMargins(dp(6), dp(6), dp(6), dp(6))
+                      }
+                      grid.addView(tile, lp)
+                  }
+                  root.addView(grid)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun onTile(item: Item) {
+                  if (item.kind == "soon") toast(item.name + ": در نسخه بعد اضافه می‌شود") else showDialog(item)
+              }
+
+              private fun showDialog(item: Item) {
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  val key = "cfg_" + item.name
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(8), dp(20), 0)
+                  }
+                  box.addView(TextView(this).apply { text = item.hint; textSize = 13f })
+                  val input = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      minLines = if (item.kind == "wg") 8 else 3
+                      gravity = Gravity.TOP or Gravity.START
+                      textSize = 12f
+                      typeface = Typeface.MONOSPACE
+                      setText(prefs.getString(key, ""))
+                  }
+                  if (item.kind != "tor") box.addView(input)
+                  statusView = TextView(this).apply { text = "وضعیت: قطع"; setPadding(0, dp(8), 0, 0) }
+                  box.addView(statusView)
+
+                  val dialog = AlertDialog.Builder(this)
+                      .setTitle(item.emoji + " " + item.name)
+                      .setView(box)
+                      .setPositiveButton("اتصال", null)
+                      .setNegativeButton("قطع", null)
+                      .setNeutralButton("بستن", null)
+                      .create()
+                  dialog.show()
+                  dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                      val text = input.text.toString()
+                      if (item.kind != "tor") prefs.edit().putString(key, text).apply()
+                      when (item.kind) {
+                          "wg" -> ensureVpn { connectWg(text) }
+                          "ss" -> ensureVpn { connectSs(text) }
+                          "tor" -> ensureVpn { connectTor() }
+                      }
+                  }
+                  dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                      Thread { stopAllSync(); setStatus("وضعیت: قطع") }.start()
+                  }
+                  dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { dialog.dismiss() }
+              }
+
+              // ---------- VPN permission ----------
+              private fun ensureVpn(action: () -> Unit) {
+                  val intent = VpnService.prepare(this)
+                  if (intent != null) {
+                      pendingAction = action
+                      @Suppress("DEPRECATION")
+                      startActivityForResult(intent, 1)
+                  } else action()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  @Suppress("DEPRECATION")
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) pendingAction?.invoke()
+                  else if (requestCode == 1) toast("اجازه VPN داده نشد")
+                  pendingAction = null
+              }
+
+              // ---------- WireGuard ----------
+              private fun connectWg(cfg: String) {
+                  setStatus("در حال اتصال…")
+                  Thread {
+                      try {
+                          stopAllSync()
+                          val config = Config.parse(BufferedReader(StringReader(cfg)))
+                          backend!!.setState(tunnel, Tunnel.State.UP, config)
+                          setStatus("وضعیت: متصل ✅")
+                      } catch (e: Exception) { fail(e) }
+                  }.start()
+              }
+
+              // ---------- Outline / Shadowsocks ----------
+              private fun connectSs(key: String) {
+                  setStatus("در حال اتصال…")
+                  Thread {
+                      try {
+                          stopAllSync()
+                          val ss = parseSs(key)
+                          val bin = File(applicationInfo.nativeLibraryDir, "libsslocal.so")
+                          if (!bin.exists()) throw Exception("هسته Outline در این بیلد وجود ندارد (لاگ مرحله دانلود sslocal را ببینید)")
+                          val ip = InetAddress.getByName(ss.host).hostAddress!!
+                          val srv = if (ip.contains(':')) "[$ip]:${ss.port}" else "$ip:${ss.port}"
+                          val p = ProcessBuilder(
+                              bin.path, "-b", "127.0.0.1:10808", "-s", srv,
+                              "-m", ss.method, "-k", ss.pass, "--protocol", "socks", "-U"
+                          ).redirectErrorStream(true).start()
+                          Cores.proc = p
+                          val log = StringBuilder()
+                          Thread {
+                              try {
+                                  p.inputStream.bufferedReader().forEachLine {
+                                      synchronized(log) { if (log.length < 600) log.append(it).append('\n') }
+                                  }
+                              } catch (_: Exception) {}
+                          }.start()
+                          var ok = false
+                          val end = System.currentTimeMillis() + 8000
+                          while (System.currentTimeMillis() < end && p.isAlive) {
+                              if (portOpen(10808)) { ok = true; break }
+                              Thread.sleep(250)
+                          }
+                          if (!ok) throw Exception("sslocal: " + synchronized(log) { log.toString() })
+                          startTun(10808, true)
+                      } catch (e: Exception) { stopAllSync(); fail(e) }
+                  }.start()
+              }
+
+              private fun b64(s: String): String {
+                  var t = s.replace('-', '+').replace('_', '/')
+                  while (t.length % 4 != 0) t += "="
+                  return String(Base64.decode(t, Base64.DEFAULT))
+              }
+
+              private fun parseSs(raw: String): Ss {
+                  var s = raw.trim()
+                  if (!s.startsWith("ss://")) throw Exception("کلید باید با ss:// شروع شود")
+                  s = s.removePrefix("ss://").substringBefore('#').substringBefore('?').trimEnd('/')
+                  val method: String
+                  val pass: String
+                  val hp: String
+                  if (s.contains('@')) {
+                      val ui = s.substringBeforeLast('@')
+                      hp = s.substringAfterLast('@')
+                      val cred = if (ui.contains(':')) java.net.URLDecoder.decode(ui, "UTF-8") else b64(ui)
+                      method = cred.substringBefore(':')
+                      pass = cred.substringAfter(':')
+                  } else {
+                      val d = b64(s)
+                      val ui = d.substringBeforeLast('@')
+                      hp = d.substringAfterLast('@')
+                      method = ui.substringBefore(':')
+                      pass = ui.substringAfter(':')
+                  }
+                  val host = hp.substringBeforeLast(':').trim('[', ']')
+                  val port = hp.substringAfterLast(':').trim().toInt()
+                  return Ss(host, port, method, pass)
+              }
+
+              // ---------- Tor ----------
+              private fun connectTor() {
+                  setStatus("در حال راه‌اندازی تور…")
+                  Thread {
+                      try {
+                          stopAllSync()
+                          val latch = CountDownLatch(1)
+                          var svc: TorService? = null
+                          val c = object : ServiceConnection {
+                              override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
+                                  svc = (b as TorService.LocalBinder).service
+                                  latch.countDown()
+                              }
+                              override fun onServiceDisconnected(n: ComponentName?) {}
+                          }
+                          torConn = c
+                          runOnUiThread { bindService(Intent(this, TorService::class.java), c, Context.BIND_AUTO_CREATE) }
+                          if (!latch.await(30, TimeUnit.SECONDS)) throw Exception("سرویس تور بالا نیامد")
+                          var port = 0
+                          val end = System.currentTimeMillis() + 180000
+                          while (System.currentTimeMillis() < end) {
+                              val cc = svc?.torControlConnection
+                              if (cc != null) {
+                                  try {
+                                      val ph = cc.getInfo("status/bootstrap-phase") ?: ""
+                                      val pr = Regex("PROGRESS=(\\d+)").find(ph)?.groupValues?.get(1) ?: "0"
+                                      setStatus("تور: $pr%")
+                                      if (pr == "100") {
+                                          val l = cc.getInfo("net/listeners/socks") ?: ""
+                                          port = Regex(":(\\d+)").find(l)?.groupValues?.get(1)?.toInt() ?: 0
+                                          break
+                                      }
+                                  } catch (_: Exception) {}
+                              }
+                              Thread.sleep(1000)
+                          }
+                          if (port == 0) throw Exception("اتصال به تور کامل نشد")
+                          startTun(port, false)
+                      } catch (e: Exception) { stopAllSync(); fail(e) }
+                  }.start()
+              }
+
+              // ---------- shared ----------
+              private fun startTun(port: Int, udp: Boolean) {
+                  startService(Intent(this, TunService::class.java).putExtra("port", port).putExtra("udp", udp))
+                  Thread.sleep(1500)
+                  val e = Cores.err
+                  if (e != null) throw Exception(e)
+                  setStatus("وضعیت: متصل ✅")
+              }
+
+              private fun portOpen(port: Int): Boolean = try {
+                  Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 300); true }
+              } catch (_: Exception) { false }
+
+              private fun stopAllSync() {
+                  try { backend!!.setState(tunnel, Tunnel.State.DOWN, null) } catch (_: Exception) {}
+                  startService(Intent(this, TunService::class.java).setAction("stop"))
+                  Cores.proc?.destroy(); Cores.proc = null
+                  torConn?.let { c ->
+                      torConn = null
+                      runOnUiThread { try { unbindService(c) } catch (_: Exception) {} }
+                  }
+                  try { stopService(Intent(this, TorService::class.java)) } catch (_: Exception) {}
+              }
+
+              private fun fail(e: Exception) {
+                  setStatus("وضعیت: خطا")
+                  toast("خطا: " + (e.message ?: e.javaClass.simpleName))
+              }
+
+              private fun setStatus(s: String) = runOnUiThread { statusView?.text = s }
+              private fun toast(s: String) = runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+          }
+          EOF
+
+      - name: Build tun2socks (hev-socks5-tunnel)
+        continue-on-error: true
+        run: |
+          mkdir tun && cd tun
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/heiher/hev-socks5-tunnel jni
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          "$NDK/ndk-build" APP_ABI=arm64-v8a APP_PLATFORM=android-24 -j4
+          cd ..
+          find tun -name 'libhev-socks5-tunnel.so'
+          cp tun/libs/arm64-v8a/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
+
+          CLS=$(grep -rhoE '"hev/[A-Za-z0-9_/]+"' tun/jni/src/*jni* 2>/dev/null | head -1 | tr -d '"')
+          echo "JNI class: ${CLS:-not found, keeping default}"
+          if [ -n "$CLS" ] && [ "$CLS" != "hev/htproxy/TProxyService" ]; then
+            PKG=${CLS%/*}; NAME=${CLS##*/}; PKGDOT=${PKG//\//.}
+            rm -rf app/src/main/java/hev
+            mkdir -p "app/src/main/java/$PKG"
+            printf 'package %s;\npublic class %s {\n static { System.loadLibrary("hev-socks5-tunnel"); }\n public static native void TProxyStartService(String c, int fd);\n public static native void TProxyStopService();\n}\n' "$PKGDOT" "$NAME" > "app/src/main/java/$CLS.java"
+            printf 'package app.menu.vpn;\npublic class Bridge {\n public static void start(String p, int fd) { %s.%s.TProxyStartService(p, fd); }\n public static void stop() { %s.%s.TProxyStopService(); }\n}\n' "$PKGDOT" "$NAME" "$PKGDOT" "$NAME" > app/src/main/java/app/menu/vpn/Bridge.java
+          fi
+
+      - name: Fetch shadowsocks-rust (sslocal)
+        continue-on-error: true
+        run: |
+          API=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases/latest)
+          URL=$(echo "$API" | grep -oE 'https://[^"]*aarch64-unknown-linux-musl\.tar\.xz' | head -1)
+          echo "sslocal url: $URL"
+          curl -fsSL "$URL" -o ss.tar.xz
+          mkdir ssx && tar -xJf ss.tar.xz -C ssx
+          cp ssx/sslocal app/src/main/jniLibs/arm64-v8a/libsslocal.so
+          chmod +x app/src/main/jniLibs/arm64-v8a/libsslocal.so
+
+      - name: Show native libs
+        run: ls -la app/src/main/jniLibs/arm64-v8a/ || true
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VpnMenu-apk
+          path: app/build/outputs/apk/debug/*.apk
